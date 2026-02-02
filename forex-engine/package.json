@@ -1,0 +1,8 @@
+{
+  "name": "forex-engine",
+  "private": true,
+  "packageManager": "pnpm@9.0.0",
+  "scripts": {
+    "dev": "pnpm -r dev"
+  }
+}

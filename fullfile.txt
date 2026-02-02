@@ -1,0 +1,682 @@
+Got it. Here’s the **exact Phase 0 folder structure + code skeleton** for a **stable chart engine + plugin overlay system** (so you never rewrite the server again — you just drop new plugins in).
+
+This is **Phase 0 only**: live-ish candle stream (stub for now), smooth chart, WebSocket updates, plugin loader, overlay payload → UI renderer.
+
+---
+
+## 1) Repo Folder Structure (Phase 0)
+
+```
+forex-engine/
+  package.json
+  pnpm-workspace.yaml
+  README.md
+
+  packages/
+    shared/
+      package.json
+      tsconfig.json
+      src/
+        types.ts
+
+  apps/
+    server/
+      package.json
+      tsconfig.json
+      src/
+        index.ts
+        protocol.ts
+        state.ts
+        feed/
+          feed.types.ts
+          stub.feed.ts
+        overlays/
+          overlayEngine.ts
+          plugin.types.ts
+        plugins/
+          demo.lastCloseLine.ts
+          demo.swingLabels.ts
+
+    web/
+      package.json
+      vite.config.ts
+      index.html
+      src/
+        main.ts
+        chart/
+          chart.ts
+          protocol.ts
+          renderOverlays.ts
+```
+
+---
+
+## 2) Message Protocol (Server → UI)
+
+Everything is JSON over WebSocket:
+
+* **snapshot**: send full candle history on connect
+* **candle**: send the newest candle updates
+* **overlays**: send full overlay payload after recompute
+
+Example:
+
+```json
+{ "type":"candle", "symbol":"EURUSD", "tf":"M5", "candle": { "time": 1700000000, "open":1.1, "high":1.101, "low":1.099, "close":1.1005 } }
+```
+
+---
+
+## 3) Code Skeleton (Copy/Paste)
+
+### `pnpm-workspace.yaml`
+
+```yaml
+packages:
+  - "apps/*"
+  - "packages/*"
+```
+
+### Root `package.json`
+
+```json
+{
+  "name": "forex-engine",
+  "private": true,
+  "packageManager": "pnpm@9.0.0",
+  "scripts": {
+    "dev": "pnpm -r dev"
+  }
+}
+```
+
+---
+
+## packages/shared
+
+### `packages/shared/package.json`
+
+```json
+{
+  "name": "@fe/shared",
+  "version": "0.0.1",
+  "main": "src/types.ts",
+  "type": "module"
+}
+```
+
+### `packages/shared/src/types.ts`
+
+```ts
+export type Candle = {
+  time: number;   // unix seconds
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+};
+
+export type OverlayLine = {
+  id: string;
+  kind: "hline";
+  price: number;
+  label?: string;
+};
+
+export type OverlayMarker = {
+  id: string;
+  time: number; // candle time (unix seconds)
+  position: "aboveBar" | "belowBar";
+  text: string;
+};
+
+export type OverlayPayload = {
+  lines: OverlayLine[];
+  markers: OverlayMarker[];
+  // zones coming Phase 2 (we keep the slot so protocol stays stable)
+  zones?: any[];
+};
+
+export type WsSnapshotMsg = {
+  type: "snapshot";
+  symbol: string;
+  tf: string;
+  candles: Candle[];
+};
+
+export type WsCandleMsg = {
+  type: "candle";
+  symbol: string;
+  tf: string;
+  candle: Candle;
+};
+
+export type WsOverlaysMsg = {
+  type: "overlays";
+  symbol: string;
+  tf: string;
+  overlays: OverlayPayload;
+};
+
+export type WsMsg = WsSnapshotMsg | WsCandleMsg | WsOverlaysMsg;
+```
+
+---
+
+## apps/server
+
+### `apps/server/package.json`
+
+```json
+{
+  "name": "@fe/server",
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "dev": "ts-node-dev --respawn --transpile-only src/index.ts"
+  },
+  "dependencies": {
+    "@fe/shared": "workspace:*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "ts-node-dev": "^2.0.0",
+    "typescript": "^5.5.0"
+  }
+}
+```
+
+### `apps/server/src/state.ts`
+
+```ts
+import type { Candle } from "@fe/shared";
+
+export type EngineState = {
+  symbol: string;
+  tf: string;
+  candles: Candle[];
+};
+
+export function createState(): EngineState {
+  return {
+    symbol: "EURUSD",
+    tf: "M5",
+    candles: []
+  };
+}
+```
+
+### `apps/server/src/feed/feed.types.ts`
+
+```ts
+import type { Candle } from "@fe/shared";
+
+export type FeedHandler = (candle: Candle) => void;
+
+export type CandleFeed = {
+  start: (onCandle: FeedHandler) => void;
+  stop: () => void;
+};
+```
+
+### `apps/server/src/feed/stub.feed.ts`
+
+```ts
+import type { Candle } from "@fe/shared";
+import type { CandleFeed, FeedHandler } from "./feed.types.js";
+
+function clamp(n: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, n));
+}
+
+export function createStubFeed(): CandleFeed {
+  let timer: NodeJS.Timeout | null = null;
+  let last = 1.1000;
+
+  return {
+    start(onCandle: FeedHandler) {
+      // create a candle every 2 seconds (fake M5-ish stream)
+      timer = setInterval(() => {
+        const now = Math.floor(Date.now() / 1000);
+        const drift = (Math.random() - 0.5) * 0.0010; // random wiggle
+        const open = last;
+        const close = clamp(open + drift, 0.5, 2.0);
+        const high = Math.max(open, close) + Math.random() * 0.0005;
+        const low = Math.min(open, close) - Math.random() * 0.0005;
+
+        const candle: Candle = { time: now, open, high, low, close };
+        last = close;
+        onCandle(candle);
+      }, 2000);
+    },
+    stop() {
+      if (timer) clearInterval(timer);
+      timer = null;
+    }
+  };
+}
+```
+
+### `apps/server/src/overlays/plugin.types.ts`
+
+```ts
+import type { Candle, OverlayPayload } from "@fe/shared";
+
+export type PluginContext = {
+  symbol: string;
+  tf: string;
+};
+
+export type OverlayPlugin = {
+  id: string;
+  compute: (candles: Candle[], ctx: PluginContext) => OverlayPayload;
+};
+```
+
+### `apps/server/src/overlays/overlayEngine.ts`
+
+```ts
+import type { Candle, OverlayPayload } from "@fe/shared";
+import type { OverlayPlugin, PluginContext } from "./plugin.types.js";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+export async function loadPlugins(): Promise<OverlayPlugin[]> {
+  const dir = join(process.cwd(), "src", "plugins");
+  const files = (await readdir(dir)).filter(f => f.endsWith(".ts"));
+  const plugins: OverlayPlugin[] = [];
+
+  for (const f of files) {
+    const modUrl = pathToFileURL(join(dir, f)).href;
+    const mod = await import(modUrl);
+    if (mod?.plugin?.id && typeof mod.plugin.compute === "function") {
+      plugins.push(mod.plugin as OverlayPlugin);
+    }
+  }
+
+  return plugins;
+}
+
+export function runPlugins(
+  plugins: OverlayPlugin[],
+  candles: Candle[],
+  ctx: PluginContext
+): OverlayPayload {
+  const merged: OverlayPayload = { lines: [], markers: [], zones: [] };
+
+  for (const p of plugins) {
+    const out = p.compute(candles, ctx);
+    if (out?.lines) merged.lines.push(...out.lines);
+    if (out?.markers) merged.markers.push(...out.markers);
+    if (out?.zones) merged.zones?.push(...out.zones);
+  }
+
+  return merged;
+}
+```
+
+### `apps/server/src/plugins/demo.lastCloseLine.ts`
+
+```ts
+import type { OverlayPlugin } from "../overlays/plugin.types.js";
+
+export const plugin: OverlayPlugin = {
+  id: "demo.lastCloseLine",
+  compute(candles) {
+    if (candles.length === 0) return { lines: [], markers: [], zones: [] };
+    const last = candles[candles.length - 1];
+
+    return {
+      lines: [
+        { id: "last-close", kind: "hline", price: last.close, label: "Last Close" }
+      ],
+      markers: [],
+      zones: []
+    };
+  }
+};
+```
+
+### `apps/server/src/plugins/demo.swingLabels.ts`
+
+```ts
+import type { OverlayPlugin } from "../overlays/plugin.types.js";
+
+// dumb simple swing marker demo (Phase 1 will replace with real HH/HL logic)
+export const plugin: OverlayPlugin = {
+  id: "demo.swingLabels",
+  compute(candles) {
+    const markers = [];
+    for (let i = 2; i < candles.length - 2; i++) {
+      const c = candles[i];
+      const prev1 = candles[i - 1], prev2 = candles[i - 2];
+      const next1 = candles[i + 1], next2 = candles[i + 2];
+
+      const isSwingHigh =
+        c.high > prev1.high && c.high > prev2.high && c.high > next1.high && c.high > next2.high;
+
+      const isSwingLow =
+        c.low < prev1.low && c.low < prev2.low && c.low < next1.low && c.low < next2.low;
+
+      if (isSwingHigh) {
+        markers.push({ id: `sh-${c.time}`, time: c.time, position: "aboveBar", text: "SH" });
+      }
+      if (isSwingLow) {
+        markers.push({ id: `sl-${c.time}`, time: c.time, position: "belowBar", text: "SL" });
+      }
+    }
+
+    return { lines: [], markers, zones: [] };
+  }
+};
+```
+
+### `apps/server/src/index.ts`
+
+```ts
+import { WebSocketServer } from "ws";
+import type { WsMsg } from "@fe/shared";
+import { createState } from "./state.js";
+import { createStubFeed } from "./feed/stub.feed.js";
+import { loadPlugins, runPlugins } from "./overlays/overlayEngine.js";
+
+const PORT = 8787;
+
+async function main() {
+  const state = createState();
+  const wss = new WebSocketServer({ port: PORT });
+
+  const plugins = await loadPlugins();
+  console.log(`[server] loaded plugins: ${plugins.map(p => p.id).join(", ") || "(none)"}`);
+
+  function broadcast(msg: WsMsg) {
+    const raw = JSON.stringify(msg);
+    for (const client of wss.clients) {
+      if (client.readyState === client.OPEN) client.send(raw);
+    }
+  }
+
+  wss.on("connection", (ws) => {
+    const snap: WsMsg = {
+      type: "snapshot",
+      symbol: state.symbol,
+      tf: state.tf,
+      candles: state.candles
+    };
+    ws.send(JSON.stringify(snap));
+  });
+
+  const feed = createStubFeed();
+
+  feed.start((candle) => {
+    // keep rolling dataset (Phase 0: last 500 candles)
+    state.candles.push(candle);
+    if (state.candles.length > 500) state.candles.shift();
+
+    broadcast({ type: "candle", symbol: state.symbol, tf: state.tf, candle });
+
+    const overlays = runPlugins(plugins, state.candles, { symbol: state.symbol, tf: state.tf });
+    broadcast({ type: "overlays", symbol: state.symbol, tf: state.tf, overlays });
+  });
+
+  console.log(`[server] ws://localhost:${PORT} running`);
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+```
+
+---
+
+## apps/web
+
+### `apps/web/package.json`
+
+```json
+{
+  "name": "@fe/web",
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite"
+  },
+  "dependencies": {
+    "@fe/shared": "workspace:*",
+    "lightweight-charts": "^4.2.0"
+  },
+  "devDependencies": {
+    "vite": "^5.0.0",
+    "typescript": "^5.5.0"
+  }
+}
+```
+
+### `apps/web/index.html`
+
+```html
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Forex Engine</title>
+    <style>
+      html, body { height: 100%; margin: 0; }
+      #app { height: 100%; display: flex; flex-direction: column; }
+      #header { padding: 10px; font-family: Arial; border-bottom: 1px solid #ddd; }
+      #chart { flex: 1; }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="header">Forex Engine — Phase 0</div>
+      <div id="chart"></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
+```
+
+### `apps/web/src/chart/chart.ts`
+
+```ts
+import { createChart, type IChartApi, type ISeriesApi } from "lightweight-charts";
+import type { Candle } from "@fe/shared";
+
+export type ChartCtx = {
+  chart: IChartApi;
+  candles: ISeriesApi<"Candlestick">;
+};
+
+export function initChart(container: HTMLElement): ChartCtx {
+  const chart = createChart(container, {
+    autoSize: true,
+    layout: { background: { type: "solid", color: "white" }, textColor: "#111" },
+    grid: { vertLines: { visible: true }, horzLines: { visible: true } },
+    crosshair: { mode: 1 }
+  });
+
+  const candles = chart.addCandlestickSeries();
+  return { chart, candles };
+}
+
+export function setAllCandles(ctx: ChartCtx, data: Candle[]) {
+  ctx.candles.setData(data.map(c => ({
+    time: c.time as any,
+    open: c.open, high: c.high, low: c.low, close: c.close
+  })));
+}
+
+export function updateCandle(ctx: ChartCtx, c: Candle) {
+  ctx.candles.update({
+    time: c.time as any,
+    open: c.open, high: c.high, low: c.low, close: c.close
+  });
+}
+```
+
+### `apps/web/src/chart/renderOverlays.ts`
+
+```ts
+import type { OverlayPayload } from "@fe/shared";
+import type { ChartCtx } from "./chart";
+
+export type OverlayState = {
+  priceLines: Map<string, any>;
+};
+
+export function createOverlayState(): OverlayState {
+  return { priceLines: new Map() };
+}
+
+export function renderOverlays(ctx: ChartCtx, state: OverlayState, overlays: OverlayPayload) {
+  // 1) Lines (Phase 0: horizontal only)
+  const seen = new Set<string>();
+
+  for (const l of overlays.lines) {
+    seen.add(l.id);
+
+    if (!state.priceLines.has(l.id)) {
+      const pl = ctx.candles.createPriceLine({
+        price: l.price,
+        title: l.label ?? l.id
+      });
+      state.priceLines.set(l.id, pl);
+    } else {
+      const pl = state.priceLines.get(l.id);
+      pl.applyOptions({ price: l.price, title: l.label ?? l.id });
+    }
+  }
+
+  // delete removed lines
+  for (const [id, pl] of state.priceLines.entries()) {
+    if (!seen.has(id)) {
+      ctx.candles.removePriceLine(pl);
+      state.priceLines.delete(id);
+    }
+  }
+
+  // 2) Markers
+  ctx.candles.setMarkers(
+    overlays.markers.map(m => ({
+      time: m.time as any,
+      position: m.position,
+      text: m.text
+    }))
+  );
+}
+```
+
+### `apps/web/src/main.ts`
+
+```ts
+import type { WsMsg, WsOverlaysMsg, WsSnapshotMsg, WsCandleMsg } from "@fe/shared";
+import { initChart, setAllCandles, updateCandle } from "./chart/chart";
+import { createOverlayState, renderOverlays } from "./chart/renderOverlays";
+
+const chartEl = document.getElementById("chart")!;
+const ctx = initChart(chartEl);
+const overlayState = createOverlayState();
+
+const ws = new WebSocket("ws://localhost:8787");
+
+ws.onmessage = (ev) => {
+  const msg = JSON.parse(ev.data) as WsMsg;
+
+  if (msg.type === "snapshot") {
+    const m = msg as WsSnapshotMsg;
+    setAllCandles(ctx, m.candles);
+    return;
+  }
+
+  if (msg.type === "candle") {
+    const m = msg as WsCandleMsg;
+    updateCandle(ctx, m.candle);
+    return;
+  }
+
+  if (msg.type === "overlays") {
+    const m = msg as WsOverlaysMsg;
+    renderOverlays(ctx, overlayState, m.overlays);
+    return;
+  }
+};
+```
+
+---
+
+## 4) How to Run (Windows)
+
+From the repo root:
+
+```bash
+pnpm install
+pnpm --filter @fe/server dev
+```
+
+In a second terminal:
+
+```bash
+pnpm --filter @fe/web dev
+```
+
+Then open the URL Vite prints (usually `http://localhost:5173`).
+
+You should see:
+
+* live candles moving every ~2 seconds
+* a **“Last Close”** horizontal line that updates
+* “SH / SL” markers appearing occasionally
+
+---
+
+## 5) How You Add New Overlays (This is the whole point)
+
+You **do not touch the server**.
+
+You only add a file in:
+
+```
+apps/server/src/plugins/yourPlugin.ts
+```
+
+Export:
+
+```ts
+export const plugin = { id: "...", compute(candles, ctx) { return { lines:[], markers:[], zones:[] } } }
+```
+
+That’s it. Your overlay shows up on the chart.
+
+---
+
+## 6) Phase 0 Verification Checklist (Simple + Brutal)
+
+If **any** of these fail, Phase 0 is not done.
+
+1. **Chart behaves like TradingView basics**
+
+   * Pan/zoom works smoothly
+   * Crosshair works
+   * No freezing after 2–3 minutes
+
+2. **Live streaming is real**
+
+   * Candles keep updating continuously
+   * Refreshing the page shows a snapshot (history) immediately
+
+3. **Plugin system is real**
+
+   * You can delete `demo.swingLabels.ts` and the labels disappear
+   * You can add a new plugin file and it appears (restart server is acceptable in Phase 0)
+
+4. **Overlays do NOT break candles**
+
+   * Even with overlays, candles keep updating correctly
+
+---
+
+If you want, next message I’ll give you **Phase 0 → Phase 1 upgrade plan**: turn the demo swing markers into your real **bull-only HH/HL (close-confirmed)** logic as clean plugins, plus a “regime” plugin (bull vs chop) without touching the UI protocol.
